@@ -1,2 +1,4 @@
 fuentes/
 local.env
+/macbook/tesla_icd.json
+/macbook/libvulkan_tesla.so

@@ -1,5 +1,17 @@
 # tesla-vulkan
 
+## MacBook7,1 · GeForce 320M
+
+В этой ветке есть исправления для Horizon и отдельная проверка Direct3D 9 через DXVK.
+См. [сборку, результаты и ограничения](macbook/README.md) и [тест массивов текстур](macbook/TESTS.md).
+Драйвер экспериментальный. После испытаний наблюдались искажения текста в Xfce.
+Для проверки выбирайте драйвер только для процесса игры. Перед запуском сохраните работу.
+
+Далее приведено описание [исходного проекта](https://github.com/jlcampana/tesla-vulkan).
+Готовый пакет из его Releases не содержит локальных исправлений этой ветки.
+
+## Proyecto original
+
 Driver **Vulkan** experimental para las gráficas NVIDIA **Tesla** (GeForce 8 a GeForce 300), hecho y probado
 en la **GeForce 320M** (MCP89, chipset `0xaf`) de un Mac mini de 2010 con Linux y `nouveau`. Hoy esas
 gráficas solo tienen OpenGL (driver `nv50` de Mesa); NVK empieza en Kepler.
