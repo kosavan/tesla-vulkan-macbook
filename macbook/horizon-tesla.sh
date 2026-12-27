@@ -37,6 +37,9 @@ unset LD_LIBRARY_PATH
 unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER LP_NUM_THREADS
 unset VK_ICD_FILENAMES VK_ADD_DRIVER_FILES TVK_OPT TVK_GOPT TVK_CODE_KIB
 export VK_DRIVER_FILES="$icd" HORIZON_GRAPHICS_API=vulkan WGPU_BACKEND=vulkan
+# On MCP89 keep ordinary Vulkan buffers out of the small reserved VRAM.
+# Request physical window dimensions even when Xft DPI is above 96.
+export TVK_GART_BUFFERS="${TVK_GART_BUFFERS:-1}" WINIT_X11_SCALE_FACTOR=1
 export HORIZON_FLAT_DRAWS=0 HORIZON_PARTICLES_GPU=0 HORIZON_GPU_CULL=0
 export HORIZON_NO_ENTITY_SKIN=1 HORIZON_HDR_OUTPUT=off
 exec "$launcher" play --instance horizon --arg=--width --arg="$width" \

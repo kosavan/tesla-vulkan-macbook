@@ -9,6 +9,7 @@
 
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -582,12 +583,22 @@ tvk_create_drm_physical_device(struct vk_instance *vk_instance,
       }
    }
    uint32_t sys = pdev->heap_count++;
-   pdev->heaps[sys] = (VkMemoryHeap) { .size = sys_heap, .flags = 0 };
+   /* MCP89 comparte la RAM con la CPU. Cuando se opta por usar GART para
+    * buffers, exponerla también como memoria local en la UMA: gpu-allocator
+    * requiere DEVICE_LOCAL aunque la CPU pueda acceder al mismo tipo. */
+   const char *gart = getenv("TVK_GART_BUFFERS");
+   pdev->gart_buffers = pdev->chipset == 0xaf && gart && !strcmp(gart, "1");
+   if (pdev->gart_buffers && pdev->gart_size)
+      sys_heap = MIN2(sys_heap, pdev->gart_size);
+   pdev->heaps[sys] = (VkMemoryHeap) {
+      .size = sys_heap, .flags = pdev->gart_buffers ? VK_MEMORY_HEAP_DEVICE_LOCAL_BIT : 0,
+   };
    pdev->mem[pdev->type_count] = (struct tvk_mem_type) { NOUVEAU_GEM_DOMAIN_GART, 0 };
    pdev->types[pdev->type_count++] = (VkMemoryType) {
       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                       (pdev->gart_buffers ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0),
       .heapIndex = sys,
    };
 
@@ -674,8 +685,8 @@ tvk_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
             }
             const uint64_t usado = p_atomic_read(&pdev->heap_used[i]);
             b->heapUsage[i] = usado;
-            b->heapBudget[i] = pdev->heaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? pdev->heaps[i].size :
-                               MIN2(pdev->heaps[i].size, usado + libre);
+            b->heapBudget[i] = i == pdev->heap_count - 1 ?
+                               MIN2(pdev->heaps[i].size, usado + libre) : pdev->heaps[i].size;
          }
          break;
       }

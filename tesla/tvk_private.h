@@ -163,6 +163,7 @@ struct tvk_physical_device {
    uint8_t pci_bus, pci_dev, pci_func;
    uint64_t vram_size;
    uint64_t gart_size;
+   bool gart_buffers;   /* MCP89: buffers en la RAM compartida */
    uint64_t bar_size;
 
    uint32_t heap_count;

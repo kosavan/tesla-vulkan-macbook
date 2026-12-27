@@ -1188,6 +1188,10 @@ tvk_AllocateMemory(VkDevice device,
    mem->heap = pdev->types[pAllocateInfo->memoryTypeIndex].heapIndex;
    mem->contada = size;
    p_atomic_add(&pdev->heap_used[mem->heap], size);
+   if (size >= (1u << 20) && getenv("TVK_DEBUG_MEMORY"))
+      fprintf(stderr, "tesla: allocation heap=%u kind=%u KiB=%" PRIu64 " totalKiB=%" PRIu64 "\n",
+              mem->heap, (unsigned)mem->kind, size >> 10,
+              (uint64_t)p_atomic_read(&pdev->heap_used[mem->heap]) >> 10);
    *pMem = tvk_device_memory_to_handle(mem);
    return VK_SUCCESS;
 }
@@ -1468,10 +1472,24 @@ tvk_GetDeviceBufferMemoryRequirements(VkDevice device,
 
    /* 256: lo que pide un buffer de constantes (minUniformBufferOffsetAlignment) */
    const uint32_t align = 256;
+   uint32_t types = tvk_memory_type_bits(pdev, 0);
+   /* MCP89: reservar la pequeña zona VRAM para imágenes en mosaico.
+    * Los buffers ordinarios pueden residir en la RAM compartida (GART).
+    * Filtrar antes de que el cliente elija el heap, nunca cambiar de dominio
+    * una asignación ya solicitada ni afectar a imágenes/dma-buf externos. */
+   if (pdev->gart_buffers &&
+       !vk_find_struct_const(pInfo->pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO)) {
+      uint32_t sys = 0;
+      for (uint32_t i = 0; i < pdev->type_count; i++)
+         if (pdev->mem[i].domain == NOUVEAU_GEM_DOMAIN_GART)
+            sys |= 1u << i;
+      if (types & sys)
+         types &= sys;
+   }
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
       .size = align64(pInfo->pCreateInfo->size, align),
       .alignment = align,
-      .memoryTypeBits = tvk_memory_type_bits(pdev, 0),
+      .memoryTypeBits = types,
    };
 
    vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {

@@ -33,15 +33,23 @@ static struct buf
 buffer(VkDeviceSize tam, VkBufferUsageFlags uso)
 {
    struct buf r;
-   uint32_t t = 0;
-   for (; t < mp.memoryTypeCount; t++)
-      if ((mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-          !(mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-         break;
    MIRA(vkCreateBuffer(dev, &(VkBufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = tam, .usage = uso }, NULL, &r.b));
+   VkMemoryRequirements req;
+   vkGetBufferMemoryRequirements(dev, r.b, &req);
+   /* En UMA un tipo visible al host también puede ser local a la GPU. */
+   const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   uint32_t t = 0;
+   for (; t < mp.memoryTypeCount; t++)
+      if ((req.memoryTypeBits & (1u << t)) && (mp.memoryTypes[t].propertyFlags & host) == host)
+         break;
+   if (t == mp.memoryTypeCount) {
+      fprintf(stderr, "sin memoria visible y coherente para el buffer\n");
+      exit(1);
+   }
    MIRA(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = tam, .memoryTypeIndex = t }, NULL, &r.m));
+        .allocationSize = req.size, .memoryTypeIndex = t }, NULL, &r.m));
    MIRA(vkBindBufferMemory(dev, r.b, r.m, 0));
    MIRA(vkMapMemory(dev, r.m, 0, VK_WHOLE_SIZE, 0, (void **)&r.p));
    return r;
