@@ -38,9 +38,15 @@ main(void)
       printf("MAL: Direct3DCreate9\nRESULTADO: 1 fallos\n");
       return 1;
    }
-   D3DADAPTER_IDENTIFIER9 id;
-   IDirect3D9_GetAdapterIdentifier(d3d, 0, 0, &id);
+   D3DADAPTER_IDENTIFIER9 id = { 0 };
+   if (!IDirect3D9_GetAdapterCount(d3d) ||
+       FAILED(IDirect3D9_GetAdapterIdentifier(d3d, 0, 0, &id))) {
+      printf("MAL: sin adaptador D3D9\nRESULTADO: 1 fallos\n");
+      IDirect3D9_Release(d3d);
+      return 1;
+   }
    printf("adaptador: %s (%s)\n", id.Description, id.Driver);
+   printf("PCI: %04lx:%04lx\n", (unsigned long)id.VendorId, (unsigned long)id.DeviceId);
 
    D3DPRESENT_PARAMETERS pp = { 0 };
    pp.Windowed = TRUE;
@@ -67,15 +73,21 @@ main(void)
    IDirect3DDevice9_EndScene(dev);
 
    IDirect3DSurface9 *bb, *cpu;
-   IDirect3DDevice9_GetBackBuffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
-   IDirect3DDevice9_CreateOffscreenPlainSurface(dev, L, L, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &cpu, NULL);
+   if (FAILED(IDirect3DDevice9_GetBackBuffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) ||
+       FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(dev, L, L, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &cpu, NULL))) {
+      printf("MAL: superficies D3D9\nRESULTADO: 1 fallos\n");
+      return 1;
+   }
    hr = IDirect3DDevice9_GetRenderTargetData(dev, bb, cpu);
    if (FAILED(hr)) {
       printf("MAL: GetRenderTargetData %08lx\n", (unsigned long)hr);
       malos++;
    } else {
       D3DLOCKED_RECT r;
-      IDirect3DSurface9_LockRect(cpu, &r, NULL, D3DLOCK_READONLY);
+      if (FAILED(IDirect3DSurface9_LockRect(cpu, &r, NULL, D3DLOCK_READONLY))) {
+         printf("MAL: LockRect\nRESULTADO: 1 fallos\n");
+         return 1;
+      }
       const DWORD *px = r.pBits;
       const int pitch = r.Pitch / 4;
       mira("(8,8) triángulo", px[8 * pitch + 8], 0xffff0000);

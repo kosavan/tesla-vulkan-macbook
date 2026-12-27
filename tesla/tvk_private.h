@@ -9,6 +9,7 @@
 
 #include <sys/types.h>
 
+#include "tvk_code_pool.h"
 #include "tvk_drm.h"
 #include "tvk_entrypoints.h"
 
@@ -56,8 +57,8 @@
 #define TVK_CLASS_2D    0x502d
 #define TVK_CLASS_CP    0x50c0       /* el driver OpenGL usa NV50_COMPUTE en MCP89; NVA3_COMPUTE solo en a3/a5/a8 */
 
-/* Segmentos de código (como nv50): VP, FP y GP de 512 KiB cada uno; el cálculo usa el de FP */
-#define TVK_CODE_SEG_LOG2 19
+/* Segmentos VP, FP y GP de 2 MiB por defecto; el cálculo usa el de FP. */
+#define TVK_CODE_DEFAULT_KIB 2048u
 #define TVK_CODE_SEG_VP   0
 #define TVK_CODE_SEG_FP   1
 #define TVK_CODE_SEG_GP   2
@@ -187,6 +188,9 @@ VK_DEFINE_HANDLE_CASTS(tvk_physical_device, vk.base, VkPhysicalDevice,
 
 struct tvk_queue {
    struct vk_queue vk;
+   int present_fd;
+   uint32_t present_count;
+   char *present_path;
 };
 
 struct tvk_device {
@@ -223,7 +227,8 @@ struct tvk_device {
    struct util_dynarray old_rings;   /* struct tvk_bo: anillos que se quedaron pequeños */
 
    simple_mtx_t code_lock;
-   uint32_t code_used[3];    /* reparto simple de cada segmento VP/FP/GP (sin liberar todavía) */
+   uint32_t code_segment_size;
+   struct tvk_code_pool code_pool[3];
    simple_mtx_t txc_lock;
    /* BOs compartidos (exportados o importados): GEM da el mismo handle a cada importación en este fd, así que se
     * cuentan y solo se cierra con la última memoria (handle → número de memorias) */
@@ -321,6 +326,7 @@ struct tvk_descriptor {
 
 struct tvk_descriptor_set_binding {
    VkDescriptorType type;
+   VkShaderStageFlags stages;
    uint32_t count;
    uint32_t desc_index;    /* primer descriptor del conjunto */
    uint32_t dynamic_index; /* primer desplazamiento dinámico (si es _DYNAMIC) */
@@ -432,6 +438,7 @@ struct tvk_gfx_prog {
 
 struct tvk_shader {
    struct vk_shader vk;
+   struct tvk_code_entry *code_entry;
    uint32_t *code;
    uint32_t code_size;
    uint32_t code_base;     /* dentro de su segmento (VP, FP; el cálculo va en el FP) */

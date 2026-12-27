@@ -70,6 +70,8 @@ tvk_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreate
       const VkDescriptorSetLayoutBinding *b = &sorted->bindings[i];
       struct tvk_descriptor_set_binding *bd = &layout->binding[b->binding];
       bd->type = b->descriptorType;
+      /* El hash del layout incluye esta máscara junto al resto de bd. */
+      bd->stages = b->stageFlags;
       bd->count = b->descriptorCount;
       bd->desc_index = desc;
       if (b->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {

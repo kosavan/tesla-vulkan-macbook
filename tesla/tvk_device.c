@@ -9,6 +9,7 @@
 #include "util/format/u_format_bptc.h"
 #include "util/half_float.h"
 #include "util/u_atomic.h"
+#include "util/os_time.h"
 #include "nv50/g80_texture.xml.h"
 #include "vk_pipeline_cache.h"
 
@@ -598,12 +599,45 @@ tvk_queue_init(struct tvk_device *dev, struct tvk_queue *queue,
       return result;
 
    queue->vk.driver_submit = tvk_queue_submit;
+   queue->present_fd = -1;
+   const char *path = getenv("TVK_FRAME_TIMES");
+   queue->present_path = path && path[0] == '/' ? strdup(path) : NULL;
    return VK_SUCCESS;
+}
+
+/* Diagnóstico opcional. Medir llamadas de presentación completadas en CPU,
+ * no el tiempo de GPU. Una sola cola, sincronizada por el cliente de Vulkan.
+ * No abrir el fichero en dispositivos que solo enumeran adaptadores. */
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_QueuePresentKHR(VkQueue handle, const VkPresentInfoKHR *info)
+{
+   VK_FROM_HANDLE(vk_queue, vk, handle);
+   struct tvk_queue *queue = container_of(vk, struct tvk_queue, vk);
+   VkResult result = wsi_common_queue_present(vk->base.device->physical->wsi_device,
+                                              vk, info);
+   if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) &&
+       info->swapchainCount && queue->present_path && queue->present_count < 8192) {
+      if (queue->present_count++ == 0) {
+         queue->present_fd = open(queue->present_path,
+                                  O_CREAT | O_EXCL | O_CLOEXEC | O_WRONLY, 0600);
+         if (queue->present_fd < 0)
+            fprintf(stderr, "tesla: TVK_FRAME_TIMES: %s\n", strerror(errno));
+      }
+      if (queue->present_fd >= 0 &&
+          dprintf(queue->present_fd, "%lld\n", (long long)os_time_get_nano()) < 0) {
+         close(queue->present_fd);
+         queue->present_fd = -1;
+      }
+   }
+   return result;
 }
 
 void
 tvk_queue_finish(struct tvk_device *dev, struct tvk_queue *queue)
 {
+   if (queue->present_fd >= 0)
+      close(queue->present_fd);
+   free(queue->present_path);
    vk_queue_finish(&queue->vk);
 }
 
@@ -668,7 +702,13 @@ tvk_device_init_engines(struct tvk_device *dev)
    dev->tls_bytes = dev->tls_pedido = TVK_TLS_TEMPS * 16;
    uint64_t stack_size = tps * dev->mp_per_tp * TVK_STACK_WARPS_ALLOC * 64 * 8;
    uint64_t tls_size = tvk_tls_size(dev, dev->tls_bytes);
-   if (tvk_dev_bo(dev, (3u << TVK_CODE_SEG_LOG2) + 0x1000, true, &dev->code) ||
+   /* Bases independientes y una página de guarda para la lectura anticipada. */
+   const char *kib = getenv("TVK_CODE_KIB");
+   dev->code_segment_size = TVK_CODE_DEFAULT_KIB * 1024u;
+   if (kib && (!strcmp(kib, "512") || !strcmp(kib, "1024") ||
+               !strcmp(kib, "2048") || !strcmp(kib, "4096")))
+      dev->code_segment_size = (uint32_t)atoi(kib) * 1024u;
+   if (tvk_dev_bo(dev, 3u * dev->code_segment_size + 0x1000, true, &dev->code) ||
        tvk_dev_bo(dev, stack_size, false, &dev->stack) ||
        tvk_dev_bo(dev, tls_size, false, &dev->tls) ||
        tvk_dev_bo(dev, 5 << 16, false, &dev->uniforms) ||
@@ -744,9 +784,9 @@ tvk_device_init_engines(struct tvk_device *dev)
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_VP_ADDRESS_HIGH, 2);
    OUT(code >> 32); OUT(code);
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_FP_ADDRESS_HIGH, 2);
-   OUT((code + (1u << TVK_CODE_SEG_LOG2)) >> 32); OUT(code + (1u << TVK_CODE_SEG_LOG2));
+   OUT((code + dev->code_segment_size) >> 32); OUT(code + dev->code_segment_size);
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_GP_ADDRESS_HIGH, 2);
-   OUT((code + (2u << TVK_CODE_SEG_LOG2)) >> 32); OUT(code + (2u << TVK_CODE_SEG_LOG2));
+   OUT((code + 2u * dev->code_segment_size) >> 32); OUT(code + 2u * dev->code_segment_size);
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_LOCAL_ADDRESS_HIGH, 3);
    OUT(tls >> 32); OUT(tls); OUT(util_logbase2(dev->tls_bytes / 8));
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_STACK_ADDRESS_HIGH, 3);
@@ -1008,6 +1048,14 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
    if (dev->fs_vacio)
       dev->fs_vacio->vk.ops->destroy(&dev->vk, &dev->fs_vacio->vk, &dev->vk.alloc);
+   if (getenv("TVK_DEBUG_CODE")) {
+      for (unsigned i = 0; i < 3; i++) {
+         const struct tvk_code_pool *pool = &dev->code_pool[i];
+         fprintf(stderr, "tesla: code segment=%u capacity=%u peak=%u live=%u uploads=%llu hits=%llu\n",
+                 i, dev->code_segment_size, pool->peak, pool->used,
+                 (unsigned long long)pool->uploads, (unsigned long long)pool->hits);
+      }
+   }
    tvk_device_free_bos(dev);
    tvk_device_free_rings(dev);
    simple_mtx_destroy(&dev->code_lock);

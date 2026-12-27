@@ -5,6 +5,7 @@
  *   profundidad  D16: el triángulo cercano tapa al lejano en los dos órdenes
  *   indices      un cuadrado con índices de 16 bits
  *   textura      como vkcube: UBO + gl_VertexIndex y textura 4×4 con sampler
+ *   etapas       16 imágenes solo de vértices antes de la textura de fragmentos (prueba explícita)
  * Uso: VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo [prueba]
  * Con TRI_PPM=fichero.ppm guarda la imagen de la última prueba. */
 #define _GNU_SOURCE
@@ -23,6 +24,7 @@
 #include "tri_frag.spv.h"
 #include "tex_vert.spv.h"
 #include "tex_frag.spv.h"
+#include "texetapas_frag.spv.h"
 #include "texsep_frag.spv.h"
 #include "texbuf_frag.spv.h"
 #include "inst_vert.spv.h"
@@ -569,7 +571,8 @@ p_geometria(const char *nombre)
    return r;
 }
 
-/* modo 0: imagen con sampler; 1: sampler inmutable; 2: imagen y sampler por separado; 3: texel buffer */
+/* modo 0: imagen con sampler; 1: sampler inmutable; 2: imagen y sampler por separado; 3: texel buffer;
+ * 4: las unidades de textura se cuentan por etapa. */
 static int
 p_textura(const char *nombre, int modo)
 {
@@ -611,13 +614,28 @@ p_textura(const char *nombre, int modo)
       binds[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
    if (modo == 3)
       binds[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+   const bool etapas = modo == 4;
+   VkImageView negra = VK_NULL_HANDLE;
+   if (etapas) {
+      binds[2] = binds[1];
+      binds[2].binding = 2;
+      binds[1] = (VkDescriptorSetLayoutBinding){ 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16,
+                                                  VK_SHADER_STAGE_VERTEX_BIT, NULL };
+      /* Una selección errónea de la unidad cero no debe devolver los mismos colores. */
+      MIRA(vkCreateImageView(dev, &(VkImageViewCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t.i, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+           .format = VK_FORMAT_R8G8B8A8_UNORM,
+           .components = { VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+                           VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE },
+           .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } }, NULL, &negra));
+   }
    VkBufferView bv = VK_NULL_HANDLE;
    if (modo == 3)
       MIRA(vkCreateBufferView(dev, &(VkBufferViewCreateInfo){ .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
            .buffer = up.b, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 0, .range = VK_WHOLE_SIZE }, NULL, &bv));
    VkDescriptorSetLayout dsl;
    MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = modo == 2 ? 3 : 2,
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = (modo == 2 || etapas) ? 3 : 2,
         .pBindings = binds }, NULL, &dsl));
    VkPipelineLayout pl;
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
@@ -628,7 +646,7 @@ p_textura(const char *nombre, int modo)
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 5,
         .pPoolSizes = (VkDescriptorPoolSize[]){ { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
                                                 { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
-                                                { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
+                                                { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, etapas ? 16 : 1 },
                                                 { VK_DESCRIPTOR_TYPE_SAMPLER, 1 },
                                                 { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1 } } },
         NULL, &dp));
@@ -641,9 +659,9 @@ p_textura(const char *nombre, int modo)
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         .pBufferInfo = &(VkDescriptorBufferInfo){ ub.b, 0, 256 } },
-      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1, .descriptorCount = 1,
-        .descriptorType = binds[1].descriptorType,
-        .pImageInfo = &(VkDescriptorImageInfo){ modo == 0 ? smp : VK_NULL_HANDLE, t.v,
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = etapas ? 2 : 1, .descriptorCount = 1,
+        .descriptorType = binds[etapas ? 2 : 1].descriptorType,
+        .pImageInfo = &(VkDescriptorImageInfo){ (modo == 0 || etapas) ? smp : VK_NULL_HANDLE, t.v,
                                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         .pTexelBufferView = &bv },
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 2, .descriptorCount = 1,
@@ -651,20 +669,47 @@ p_textura(const char *nombre, int modo)
         .pImageInfo = &(VkDescriptorImageInfo){ smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED } },
    }, 0, NULL);
 
+   if (etapas) {
+      VkDescriptorImageInfo images[16];
+      for (unsigned i = 0; i < 16; ++i)
+         images[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, negra, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      vkUpdateDescriptorSets(dev, 1, &(VkWriteDescriptorSet){
+           .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1,
+           .descriptorCount = 16, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+           .pImageInfo = images }, 0, NULL);
+   }
+
    VkRenderPass rp = render_pass(false);
    struct pipe_cfg cfg = { tex_vert, modo == 2 ? texsep_frag : modo == 3 ? texbuf_frag : tex_frag,
                            sizeof(tex_vert),
                            modo == 2 ? sizeof(texsep_frag) : modo == 3 ? sizeof(texbuf_frag) : sizeof(tex_frag),
                            false, false, false, 0, pl, rp };
+   if (etapas) {
+      cfg.fs = texetapas_frag;
+      cfg.fs_tam = sizeof(texetapas_frag);
+   }
    VkPipeline p = tuberia(&cfg);
    VkFramebuffer fb = framebuffer(rp, c.v, VK_NULL_HANDLE);
 
    VkCommandBuffer cb = empezar();
+   VkImageMemoryBarrier barrier = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = t.i, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+   };
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, 0, NULL, 0, NULL, 1, &barrier);
    vkCmdCopyBufferToImage(cb, up.b, t.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                           &(VkBufferImageCopy){ .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                                                 .imageExtent = { 4, 4, 1 } });
-   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                        0, 0, NULL, 0, NULL, 0, NULL);
+   barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+   barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        0, 0, NULL, 0, NULL, 1, &barrier);
    empezar_pase(cb, rp, fb, 0xff808080);
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, NULL);
@@ -684,6 +729,8 @@ p_textura(const char *nombre, int modo)
    vkDestroyDescriptorPool(dev, dp, NULL);
    vkDestroyDescriptorSetLayout(dev, dsl, NULL);
    vkDestroySampler(dev, smp, NULL);
+   if (negra)
+      vkDestroyImageView(dev, negra, NULL);
    if (bv)
       vkDestroyBufferView(dev, bv, NULL);
    buffer_fin(&out);
@@ -1048,16 +1095,29 @@ main(int argc, char **argv)
    sigaction(SIGSEGV, &sa, NULL);
    sigaction(SIGABRT, &sa, NULL);
 
+   const char *solo = argc > 1 ? argv[1] : NULL;
+   const bool etapas = solo && !strcmp(solo, "etapas");
    VkInstance inst;
    MIRA(vkCreateInstance(&(VkInstanceCreateInfo){ .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &(VkApplicationInfo){ .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-                                                  .apiVersion = VK_API_VERSION_1_0 } }, NULL, &inst));
+                                                  .apiVersion = etapas ? VK_API_VERSION_1_2 : VK_API_VERSION_1_0 } }, NULL, &inst));
    uint32_t n = 1;
    VkPhysicalDevice pd;
    vkEnumeratePhysicalDevices(inst, &n, &pd);
    if (!n) {
       fprintf(stderr, "sin dispositivos\n");
       return 1;
+   }
+   if (etapas) {
+      /* El driver antiguo emite un acceso a la unidad 16. No enviar ese programa al hardware. */
+      VkPhysicalDeviceDriverProperties driver = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+      VkPhysicalDeviceProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver };
+      vkGetPhysicalDeviceProperties2(pd, &props);
+      if (!strstr(driver.driverInfo, "macbook-stage-v1")) {
+         fprintf(stderr, "etapas: se requiere el driver macbook-stage-v1, sin envío a la GPU\n");
+         vkDestroyInstance(inst, NULL);
+         return 77;
+      }
    }
    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
    float prio = 1;
@@ -1077,13 +1137,13 @@ main(int argc, char **argv)
         NULL, &pool));
 
    int fallos = 0;
-   const char *solo = argc > 1 ? argv[1] : NULL;
 #define SI(n) (!solo || !strcmp(solo, n))
    if (SI("borrado")) fallos += p_borrado();
    if (SI("triangulo")) fallos += p_geometria("triangulo");
    if (SI("profundidad")) fallos += p_geometria("profundidad");
    if (SI("indices")) fallos += p_geometria("indices");
    if (SI("textura")) fallos += p_textura("textura", 0);
+   if (etapas) fallos += p_textura("etapas", 4);
    if (SI("inmutable")) fallos += p_textura("inmutable", 1);
    if (SI("separados")) fallos += p_textura("separados", 2);
    if (SI("texel")) fallos += p_textura("texel", 3);

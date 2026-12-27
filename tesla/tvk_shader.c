@@ -30,6 +30,7 @@
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
+#include "vk_util.h"
 #include "vk_nir.h"
 #include "vk_pipeline.h"
 #include "vk_graphics_state.h"
@@ -292,12 +293,18 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
    memset(map, 0xff, sizeof(*map));
    memset(map->nb, 0, sizeof(map->nb));
    memset(sh->ssbo_unit, 0xff, sizeof(sh->ssbo_unit));
+   const VkShaderStageFlags stage = mesa_to_vk_shader_stage(sh->vk.stage);
    for (uint32_t s = 0; s < MIN2(set_count, TVK_MAX_SETS); s++) {
       if (!set_layouts[s])
          continue;
       struct tvk_descriptor_set_layout *l = tvk_set_layout(set_layouts[s]);
       for (uint32_t bn = 0; bn < l->binding_count && map->nb[s] < 64; bn++) {
          const struct tvk_descriptor_set_binding *bd = &l->binding[bn];
+         /* Los índices del conjunto son globales, pero los límites de TIC,
+          * TSC y buffers se aplican por etapa. Una binding exclusiva de VS
+          * no debe desplazar las texturas de FS fuera de sus 16 ranuras. */
+         if (!(bd->stages & stage))
+            continue;
          /* los huecos entre números de enlace no existen (count 0; los bloques inline también tienen 0) */
          if (!bd->count && bd->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
             continue;
@@ -602,7 +609,8 @@ tvk_deref_unit(const struct tvk_slot_map *map, nir_src src, const int16_t units[
 static void
 tvk_tex_gather_comp(struct tvk_shader *sh, nir_tex_instr *tex)
 {
-   if (tex->op != nir_texop_tg4 || !tex->component || tex->is_shadow)
+   if (tex->op != nir_texop_tg4 || !tex->component || tex->is_shadow ||
+       tex->texture_index >= sh->tex_count)
       return;
    struct tvk_slot slot = sh->tex[tex->texture_index];
    slot.comp = tex->component;
@@ -1856,11 +1864,20 @@ tvk_assign_slots(struct nv50_ir_prog_info_out *info)
 
 /* ---- Objeto vk_shader ---- */
 
+static unsigned tvk_code_segment(mesa_shader_stage stage);
+
 static void
 tvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
                    const VkAllocationCallbacks *pAllocator)
 {
    struct tvk_shader *sh = container_of(vk_shader, struct tvk_shader, vk);
+   if (sh->code_entry) {
+      struct tvk_device *dev = container_of(vk_dev, struct tvk_device, vk);
+      unsigned seg = tvk_code_segment(sh->vk.stage);
+      simple_mtx_lock(&dev->code_lock);
+      tvk_code_drop(&dev->code_pool[seg], sh->code_entry);
+      simple_mtx_unlock(&dev->code_lock);
+   }
    free(sh->code);
    free(sh->reloc);
    vk_shader_free(vk_dev, pAllocator, &sh->vk);
@@ -1919,7 +1936,9 @@ tvk_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint32_t bin
    sh->reloc_size = blob_read_uint32(blob);
    const void *reloc = blob_read_bytes(blob, sh->reloc_size);
    blob_copy_bytes(blob, (char *)sh + TVK_SHADER_DATA_OFFSET, sizeof(*sh) - TVK_SHADER_DATA_OFFSET);
-   if (blob->overrun || !sh->code_size || (sh->reloc_size && tvk_reloc_size(reloc) != sh->reloc_size)) {
+   if (blob->overrun || !sh->code_size || sh->code_size > dev->code_segment_size ||
+       (sh->reloc_size && (sh->reloc_size < 16 || (sh->reloc_size - 16) % 20 ||
+                           ((const uint32_t *)reloc)[3] != (sh->reloc_size - 16) / 20))) {
       vk_shader_free(&dev->vk, pAllocator, &sh->vk);
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    }
@@ -1941,9 +1960,6 @@ tvk_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint32_t bin
       tvk_shader_destroy(&dev->vk, &sh->vk, pAllocator);
       return result;
    }
-   if (sh->reloc)
-      nv50_ir_relocate_code(sh->reloc, sh->code, sh->code_base, 0, 0);
-   tvk_write_code(dev, sh);
    if (getenv("TVK_DEBUG_CACHE"))
       fprintf(stderr, "tesla: shader %s de la caché (%u bytes en 0x%x)\n", mesa_shader_stage_name(stage),
               sh->code_size, sh->code_base);
@@ -1958,21 +1974,38 @@ tvk_code_segment(mesa_shader_stage stage)
           stage == MESA_SHADER_GEOMETRY ? TVK_CODE_SEG_GP : TVK_CODE_SEG_FP;
 }
 
-/* Reserva sitio en el segmento de su etapa (el cálculo va en el de FP) */
+static void
+tvk_relocate(void *ctx, uint32_t offset)
+{
+   struct tvk_shader *sh = ctx;
+   nv50_ir_relocate_code(sh->reloc, sh->code, offset, 0, 0);
+}
+
+/* La comparación y la publicación se hacen bajo el mismo cerrojo: ningún
+ * hilo puede usar una entrada que aún no se ha copiado por la BAR. */
 static VkResult
 tvk_alloc_code(struct tvk_device *dev, struct tvk_shader *sh)
 {
    unsigned seg = tvk_code_segment(sh->vk.stage);
-   uint32_t size = align(sh->code_size, 0x40);
+   struct tvk_code_pool *pool = &dev->code_pool[seg];
 
    simple_mtx_lock(&dev->code_lock);
-   if (dev->code_used[seg] + size > (1u << TVK_CODE_SEG_LOG2)) {
-      simple_mtx_unlock(&dev->code_lock);
-      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "sin sitio para el código de shaders");
+   enum tvk_code_result result =
+      tvk_code_take(pool, dev->code_segment_size, sh->vk.stage, sh->code, sh->code_size,
+                    sh->reloc ? tvk_relocate : NULL, sh, &sh->code_entry);
+   if (sh->code_entry) {
+      sh->code_base = sh->code_entry->offset;
+      if (result == TVK_CODE_NEW)
+         tvk_write_code(dev, sh);
    }
-   sh->code_base = dev->code_used[seg];
-   dev->code_used[seg] += size;
+   uint32_t used = pool->used;
    simple_mtx_unlock(&dev->code_lock);
+   if (result == TVK_CODE_OOM)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (result == TVK_CODE_FULL)
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "sin sitio para el código de shaders: segment=%u used=%u capacity=%u request=%u",
+                       seg, used, dev->code_segment_size, sh->code_size);
    return VK_SUCCESS;
 }
 
@@ -1981,7 +2014,7 @@ static void
 tvk_write_code(struct tvk_device *dev, struct tvk_shader *sh)
 {
    unsigned seg = tvk_code_segment(sh->vk.stage);
-   char *dst = (char *)dev->code.map + ((size_t)seg << TVK_CODE_SEG_LOG2) + sh->code_base;
+   char *dst = (char *)dev->code.map + (size_t)seg * dev->code_segment_size + sh->code_base;
    memcpy(dst, sh->code, sh->code_size);
    __sync_synchronize();
 }
@@ -2115,23 +2148,18 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
       sh->gfx.gp_vert_count = CLAMP(po.prop.gp.maxVertices, 1, 1024);
    }
 
+   /* Aplicar primero la interpolación por muestra: afecta a la identidad del
+    * binario. Los saltos se recolocan en tvk_alloc_code como en la caché. */
+   sh->reloc = po.bin.relocData;
+   sh->reloc_size = tvk_reloc_size(po.bin.relocData);
+   if (po.bin.fixupData)
+      nv50_ir_apply_fixups(po.bin.fixupData, sh->code,
+                           stage == MESA_SHADER_FRAGMENT && sh->gfx.min_sample_shading > 0.0f,
+                           false, 0xff, false);
+   free(po.bin.fixupData);
    VkResult result = tvk_tls_crecer(dev, sh->tls_space);
    if (result == VK_SUCCESS)
       result = tvk_alloc_code(dev, sh);
-   if (result == VK_SUCCESS) {
-      /* saltos absolutos: se recolocan a la posición final; con minSampleShading las entradas se interpolan en la
-       * muestra (force_persample_interp de nv50; tvk_lower_interp_at_instr lo tiene en cuenta) */
-      if (po.bin.relocData)
-         nv50_ir_relocate_code(po.bin.relocData, sh->code, sh->code_base, 0, 0);
-      if (po.bin.fixupData)
-         nv50_ir_apply_fixups(po.bin.fixupData, sh->code, stage == MESA_SHADER_FRAGMENT && sh->gfx.min_sample_shading > 0.0f,
-                              false, 0xff, false);
-      tvk_write_code(dev, sh);
-   }
-   /* la recolocación se guarda para la caché */
-   sh->reloc = po.bin.relocData;
-   sh->reloc_size = tvk_reloc_size(po.bin.relocData);
-   free(po.bin.fixupData);
    if (result != VK_SUCCESS) {
       tvk_shader_destroy(&dev->vk, &sh->vk, pAllocator);
       return result;

@@ -446,7 +446,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
             pdev->chipset);
    snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE, "tesla");
    snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 " · driver Vulkan para Tesla (nouveau, experimental)");
+            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 " · driver Vulkan para Tesla (nouveau, experimental) macbook-stage-v1");
 
    memcpy(p->pipelineCacheUUID, instance->driver_build_sha, VK_UUID_SIZE);
    memcpy(p->shaderBinaryUUID, instance->driver_build_sha, VK_UUID_SIZE);

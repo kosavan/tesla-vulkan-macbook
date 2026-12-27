@@ -73,6 +73,7 @@ tvk_files = files(
   'tvk_physical_device.c',
   'tvk_query.c',
   'tvk_private.h',
+  'tvk_code_pool.h',
 )
 
 tvk_deps = [

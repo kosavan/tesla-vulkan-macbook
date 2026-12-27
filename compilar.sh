@@ -11,6 +11,13 @@ cd "$(dirname "$0")"
 AQUI=$PWD
 MESA=$AQUI/fuentes/mesa
 IMAGEN=tesla-mesa
+# Debian 13 incluye wayland-protocols 1.44. En Xfce/X11 no es necesario
+# compilar Wayland. Para compilar los dos WSI hacen falta protocolos >= 1.50.
+PLATFORMS=${TVK_PLATFORMS:-x11}
+case "$PLATFORMS" in
+  x11|wayland,x11) ;;
+  *) echo "TVK_PLATFORMS: x11 o wayland,x11" >&2; exit 2 ;;
+esac
 
 # Mesa en la versión con la que se ha probado (el driver usa su runtime Vulkan y el compilador nv50)
 MESA_COMMIT=f4a7eabe72a5a70ae38f9f9ffd35259f562b7c7b
@@ -37,12 +44,13 @@ else
   OPCIONES="--buildtype=debugoptimized -Db_ndebug=false"
   CPU=""
 fi
+if [ "$PLATFORMS" = x11 ]; then OBRA=$OBRA-x11; fi
 mkdir -p fuentes/$OBRA fuentes/$SALIDA
-podman run --rm -e OBRA=$OBRA -e SALIDA=$SALIDA -e OPCIONES="$OPCIONES" -e CFLAGS="$CPU" -e CXXFLAGS="$CPU" -v "$AQUI/fuentes:/f:Z" "$IMAGEN" bash -euc '
+podman run --rm -e PLATFORMS="$PLATFORMS" -e OBRA=$OBRA -e SALIDA=$SALIDA -e OPCIONES="$OPCIONES" -e CFLAGS="$CPU" -e CXXFLAGS="$CPU" -v "$AQUI/fuentes:/f:Z" "$IMAGEN" bash -euc '
   cd /f/mesa
   if [ ! -f /f/$OBRA/build.ninja ]; then
     meson setup /f/$OBRA $OPCIONES \
-      -Dvulkan-drivers=tesla -Dgallium-drivers= -Dplatforms=wayland,x11 \
+      -Dvulkan-drivers=tesla -Dgallium-drivers= -Dplatforms="$PLATFORMS" \
       -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dgbm=disabled -Dglx=disabled \
       -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
       -Dbuild-tests=false -Dvideo-codecs= -Dvulkan-layers= -Dtools= -Dxmlconfig=disabled -Dzstd=enabled
